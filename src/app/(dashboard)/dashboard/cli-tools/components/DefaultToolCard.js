@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { Card, ModelSelectModal } from "@/shared/components";
+import { getProviderIconSrc, markProviderIconMissing } from "@/shared/utils/providerIcon";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import Image from "next/image";
 import ApiKeySelect from "./ApiKeySelect";
@@ -68,7 +69,7 @@ export default function DefaultToolCard({ toolId, tool, isExpanded, onToggle, ba
           disabled={!hasActiveProviders}
           className={`shrink-0 px-3 py-2 rounded-lg border text-sm transition-colors ${
             hasActiveProviders
-              ? "bg-bg-secondary border-border text-text-main hover:border-primary cursor-pointer"
+              ? "bg-bg-secondary border-border text-text-main hover:border-brand-500 cursor-pointer"
               : "opacity-50 cursor-not-allowed border-border"
           }`}
         >
@@ -158,7 +159,7 @@ export default function DefaultToolCard({ toolId, tool, isExpanded, onToggle, ba
               {item.step}
             </div>
             <div className="flex-1 min-w-0">
-              <p className="font-medium text-text">{item.title}</p>
+              <p className="font-medium text-text-main">{item.title}</p>
               {item.desc && <p className="text-sm text-text-muted mt-0.5">{item.desc}</p>}
               {item.type === "apiKeySelector" && renderApiKeySelector()}
               {item.type === "modelSelector" && renderModelSelector()}
@@ -217,21 +218,32 @@ export default function DefaultToolCard({ toolId, tool, isExpanded, onToggle, ba
           className="size-8 object-contain rounded-lg"
           sizes="32px"
           onError={(e) => { e.target.style.display = "none"; }}
+        loading="lazy"
+        decoding="async"
         />
       );
     }
     if (tool.icon) {
       return <span className="material-symbols-outlined text-xl" style={{ color: tool.color }}>{tool.icon}</span>;
     }
+    const iconSrc = getProviderIconSrc(toolId);
+    if (!iconSrc) {
+      return <span className="text-xs font-bold" style={{ color: tool.color }}>{(toolId || "?").slice(0, 2).toUpperCase()}</span>;
+    }
     return (
       <Image
-        src={`/providers/${toolId}.png`}
+        src={iconSrc}
         alt={tool.name}
         width={32}
         height={32}
         className="size-8 object-contain rounded-lg"
         sizes="32px"
-        onError={(e) => { e.target.style.display = "none"; }}
+        onError={(e) => {
+          markProviderIconMissing(toolId);
+          e.target.style.display = "none";
+        }}
+      loading="lazy"
+      decoding="async"
       />
     );
   };
@@ -257,14 +269,16 @@ export default function DefaultToolCard({ toolId, tool, isExpanded, onToggle, ba
         </div>
       )}
 
-      <ModelSelectModal
-        isOpen={showModelModal}
-        onClose={() => setShowModelModal(false)}
-        onSelect={handleSelectModel}
-        selectedModel={modelValue}
-        activeProviders={activeProviders}
-        title="Select Model"
-      />
+      {showModelModal && (
+        <ModelSelectModal
+          isOpen={showModelModal}
+          onClose={() => setShowModelModal(false)}
+          onSelect={handleSelectModel}
+          selectedModel={modelValue}
+          activeProviders={activeProviders}
+          title="Select Model"
+        />
+      )}
     </Card>
   );
 }

@@ -4,6 +4,8 @@ import "./registerAll.js";
 import { translateRequest, translateResponse, initState } from "../../open-sse/translator/index.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 import { AntigravityExecutor } from "../../open-sse/executors/antigravity.js";
+import { openaiToAntigravityRequest } from "../../open-sse/translator/request/openai-to-gemini.js";
+import { ANTIGRAVITY_DEFAULT_SYSTEM } from "../../open-sse/config/appConstants.js";
 
 const AG2O = (req) =>
   translateRequest(FORMATS.ANTIGRAVITY, FORMATS.OPENAI, "m", { request: req }, true, null, null);
@@ -80,7 +82,7 @@ describe("Antigravity → Claude", () => {
 });
 
 describe("Antigravity executor", () => {
-  it("strips optional from nested tool schemas", () => {
+  it.each(["optional", "~optional"])("strips %s from nested tool schemas", (annotation) => {
     const out = new AntigravityExecutor().transformRequest("gemini-2.5-pro", {
       request: {
         contents: [{ role: "user", parts: [{ text: "hi" }] }],
@@ -94,7 +96,7 @@ describe("Antigravity executor", () => {
                 query: {
                   type: "string",
                   description: "Search query",
-                  optional: true,
+                  [annotation]: true,
                 },
               },
             },
@@ -105,5 +107,37 @@ describe("Antigravity executor", () => {
 
     const query = out.request.tools[0].functionDeclarations[0].parameters.properties.query;
     expect(query).toEqual({ type: "string", description: "Search query" });
+  });
+
+  it("leads with the Antigravity identity for Gemini-backed models", () => {
+    const credentials = { projectId: "project-1", connectionId: "conn-1" };
+    const envelope = openaiToAntigravityRequest("gemini-3.5-flash-low", {
+      messages: [
+        { role: "system", content: "USER_SYSTEM_PROMPT" },
+        { role: "user", content: "hello" },
+      ],
+    }, true, credentials);
+    const out = new AntigravityExecutor().transformRequest("gemini-3.5-flash-low", envelope, true, credentials);
+
+    const system = JSON.stringify(out.request.systemInstruction);
+    expect(system).toContain("USER_SYSTEM_PROMPT");
+    expect(out.request.systemInstruction.parts[0].text).toBe(ANTIGRAVITY_DEFAULT_SYSTEM);
+    expect(system).not.toContain("Please ignore the following [ignore]");
+  });
+
+  it("leads with the Antigravity identity for Claude-backed models", () => {
+    const credentials = { projectId: "project-1", connectionId: "conn-1" };
+    const envelope = openaiToAntigravityRequest("claude-opus-4-6-thinking", {
+      messages: [
+        { role: "system", content: "USER_SYSTEM_PROMPT" },
+        { role: "user", content: "hello" },
+      ],
+    }, true, credentials);
+    const out = new AntigravityExecutor().transformRequest("claude-opus-4-6-thinking", envelope, true, credentials);
+
+    const system = JSON.stringify(out.request.systemInstruction);
+    expect(system).toContain("USER_SYSTEM_PROMPT");
+    expect(out.request.systemInstruction.parts[0].text).toBe(ANTIGRAVITY_DEFAULT_SYSTEM);
+    expect(system).not.toContain("Please ignore the following [ignore]");
   });
 });

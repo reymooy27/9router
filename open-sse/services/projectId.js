@@ -7,7 +7,15 @@
  * This significantly reduces the risk of being flagged by Google's anti-abuse systems.
  */
 
-import { CLOUD_CODE_API, LOAD_CODE_ASSIST_HEADERS, LOAD_CODE_ASSIST_METADATA } from "../config/appConstants.js";
+import {
+    CLOUD_CODE_API,
+    LOAD_CODE_ASSIST_HEADERS,
+    ANTIGRAVITY_LOAD_CODE_ASSIST_HEADERS,
+    LOAD_CODE_ASSIST_METADATA,
+    ANTIGRAVITY_ONBOARD_ATTEMPTS,
+    ANTIGRAVITY_ONBOARD_POLL_MS,
+    ANTIGRAVITY_ONBOARD_TIMEOUT_MS,
+} from "../config/appConstants.js";
 
 // ─── Cache ────────────────────────────────────────────────────────────────────
 // connectionId -> { projectId: string, fetchedAt: number }
@@ -15,6 +23,12 @@ const projectIdCache = new Map();
 
 /** How long a cached project ID is considered fresh (1 hour). */
 const CACHE_TTL_MS = 60 * 60 * 1000;
+
+// Accounts Google refuses to provision (no project after onboarding, i.e. a
+// user-supplied GCP project is required) must not pay the poll again on every
+// request. connectionId -> epoch ms after which discovery may run again.
+const discoveryBackoff = new Map();
+const DISCOVERY_BACKOFF_MS = 5 * 60 * 1000;
 
 // ─── Pending-fetch deduplication ─────────────────────────────────────────────
 // connectionId -> { promise: Promise<string|null>, controller: AbortController, startedAt: number }
@@ -48,6 +62,10 @@ export function cleanupNow() {
             try { item.controller.abort(); } catch (_) { /* ignore */ }
             pendingFetches.delete(id);
         }
+    }
+
+    for (const [id, until] of discoveryBackoff) {
+        if (until <= now) discoveryBackoff.delete(id);
     }
 }
 
@@ -83,7 +101,7 @@ startCacheCleanup();
  * @param {string} accessToken  - Valid OAuth access token
  * @returns {Promise<string|null>} Real project ID or null
  */
-export async function getProjectIdForConnection(connectionId, accessToken) {
+export async function getProjectIdForConnection(connectionId, accessToken, provider = "gemini-cli") {
     if (!connectionId || !accessToken) return null;
 
     // Return cached value if still fresh
@@ -91,6 +109,9 @@ export async function getProjectIdForConnection(connectionId, accessToken) {
     if (cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) {
         return cached.projectId;
     }
+
+    // A recent discovery found nothing; do not repeat the onboarding poll yet.
+    if ((discoveryBackoff.get(connectionId) || 0) > Date.now()) return null;
 
     // Deduplicate concurrent fetches for the same connection
     if (pendingFetches.has(connectionId)) {
@@ -102,11 +123,13 @@ export async function getProjectIdForConnection(connectionId, accessToken) {
 
     const promise = (async () => {
         try {
-            const projectId = await fetchProjectId(accessToken, controller.signal);
+            const projectId = await fetchProjectId(accessToken, controller.signal, provider);
             if (projectId) {
                 projectIdCache.set(connectionId, {projectId, fetchedAt: Date.now()});
+                discoveryBackoff.delete(connectionId);
                 return projectId;
             }
+            discoveryBackoff.set(connectionId, Date.now() + DISCOVERY_BACKOFF_MS);
             console.warn("[ProjectId] could not fetch projectId for connection", connectionId.slice(0, 8));
             return null;
         } catch (error) {
@@ -127,6 +150,7 @@ export async function getProjectIdForConnection(connectionId, accessToken) {
  */
 export function invalidateProjectId(connectionId) {
     projectIdCache.delete(connectionId);
+    discoveryBackoff.delete(connectionId);
 }
 
 /**
@@ -138,6 +162,7 @@ export function invalidateProjectId(connectionId) {
 export function removeConnection(connectionId) {
     if (!connectionId) return;
     projectIdCache.delete(connectionId);
+    discoveryBackoff.delete(connectionId);
     const pending = pendingFetches.get(connectionId);
     if (pending) {
         try { pending.controller.abort(); } catch (_) { /* ignore */ }
@@ -155,37 +180,47 @@ export function removeConnection(connectionId) {
  * @param {AbortSignal} signal
  * @returns {Promise<string|null>}
  */
-async function fetchProjectId(accessToken, signal) {
-    const response = await fetch(CLOUD_CODE_API.loadCodeAssist, {
-        method: "POST",
-        headers: { ...LOAD_CODE_ASSIST_HEADERS, "Authorization": `Bearer ${accessToken}` },
-        body: JSON.stringify({ metadata: LOAD_CODE_ASSIST_METADATA }),
-        signal
-    });
-
-    if (!response.ok) {
-        const errorText = await response.text().catch(() => "");
-        throw new Error(`loadCodeAssist failed: HTTP ${response.status} ${errorText.slice(0, 200)}`);
-    }
-
-    const data = await response.json();
-    const projectId = extractProjectId(data);
-    if (projectId) return projectId;
+async function fetchProjectId(accessToken, signal, provider) {
+    const endpoints = CLOUD_CODE_API[provider] || CLOUD_CODE_API["gemini-cli"];
+    const headers = provider === "antigravity" ? ANTIGRAVITY_LOAD_CODE_ASSIST_HEADERS : LOAD_CODE_ASSIST_HEADERS;
 
     // Determine the tier to use for onboarding
     let tierID = "legacy-tier";
-    if (Array.isArray(data.allowedTiers)) {
-        for (const tier of data.allowedTiers) {
-            if (tier && typeof tier === "object" && tier.isDefault === true) {
-                if (tier.id && typeof tier.id === "string" && tier.id.trim()) {
-                    tierID = tier.id.trim();
-                    break;
+    try {
+        const response = await fetch(endpoints.loadCodeAssist, {
+            method: "POST",
+            headers: { ...headers, "Authorization": `Bearer ${accessToken}` },
+            body: JSON.stringify({ metadata: LOAD_CODE_ASSIST_METADATA }),
+            signal
+        });
+
+        if (!response.ok) {
+            const errorText = await response.text().catch(() => "");
+            console.warn(`[ProjectId] loadCodeAssist HTTP ${response.status} ${errorText.slice(0, 200)} — trying onboarding`);
+        } else {
+            const data = await response.json();
+            const projectId = extractProjectId(data);
+            if (projectId) return projectId;
+
+            if (Array.isArray(data.allowedTiers)) {
+                for (const tier of data.allowedTiers) {
+                    if (tier && typeof tier === "object" && tier.isDefault === true) {
+                        if (tier.id && typeof tier.id === "string" && tier.id.trim()) {
+                            tierID = tier.id.trim();
+                            break;
+                        }
+                    }
                 }
             }
         }
+    } catch (error) {
+        if (signal?.aborted) throw error;
+        // A refused/blocked loadCodeAssist is exactly the un-onboarded account:
+        // onboarding is what assigns the project, so still try it.
+        console.warn(`[ProjectId] loadCodeAssist failed: ${error.message} — trying onboarding`);
     }
 
-    return onboardUser(accessToken, tierID, signal);
+    return onboardUser(accessToken, tierID, signal, endpoints, provider);
 }
 
 /**
@@ -196,11 +231,14 @@ async function fetchProjectId(accessToken, signal) {
  * @param {AbortSignal} externalSignal  – propagated from the connection's AbortController
  * @returns {Promise<string|null>}
  */
-async function onboardUser(accessToken, tierID, externalSignal) {
+async function onboardUser(accessToken, tierID, externalSignal, endpoints, provider) {
     console.log(`[ProjectId] Onboarding user with tier: ${tierID}`);
 
-    const reqBody = { tierId: tierID, metadata: LOAD_CODE_ASSIST_METADATA };
-    const MAX_ATTEMPTS = 5;
+    const reqBody = { tier_id: tierID, metadata: LOAD_CODE_ASSIST_METADATA };
+    const headers = provider === "antigravity" ? ANTIGRAVITY_LOAD_CODE_ASSIST_HEADERS : LOAD_CODE_ASSIST_HEADERS;
+    const MAX_ATTEMPTS = Number(process.env.ONBOARD_MAX_ATTEMPTS) || ANTIGRAVITY_ONBOARD_ATTEMPTS;
+    const BASE_RETRY_DELAY_MS = Number(process.env.ONBOARD_RETRY_DELAY_MS) || ANTIGRAVITY_ONBOARD_POLL_MS;
+    const ATTEMPT_TIMEOUT_MS = Number(process.env.ONBOARD_TIMEOUT_MS) || ANTIGRAVITY_ONBOARD_TIMEOUT_MS;
 
     for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
         // Bail out immediately if the connection was removed
@@ -208,14 +246,14 @@ async function onboardUser(accessToken, tierID, externalSignal) {
 
         // Per-attempt timeout controller; forwards external abort as well
         const localCtrl = new AbortController();
-        const timeoutId = setTimeout(() => localCtrl.abort(), 30_000);
+        const timeoutId = setTimeout(() => localCtrl.abort(), ATTEMPT_TIMEOUT_MS);
         const forwardAbort = () => localCtrl.abort();
         externalSignal?.addEventListener("abort", forwardAbort);
 
         try {
-            const response = await fetch(CLOUD_CODE_API.onboardUser, {
+            const response = await fetch(endpoints.onboardUser, {
                 method: "POST",
-                headers: { ...LOAD_CODE_ASSIST_HEADERS, "Authorization": `Bearer ${accessToken}` },
+                headers: { ...headers, "Authorization": `Bearer ${accessToken}` },
                 body: JSON.stringify(reqBody),
                 signal: localCtrl.signal
             });
@@ -238,24 +276,31 @@ async function onboardUser(accessToken, tierID, externalSignal) {
                 throw new Error("onboardUser done but no project_id in response");
             }
 
-            // Server not done yet – wait and retry
+            // Server not done yet – wait and retry with jitter
+            const jitter = Math.floor(Math.random() * 5000);
             console.log(`[ProjectId] Onboard attempt ${attempt}/${MAX_ATTEMPTS}: not done yet, waiting...`);
-            await new Promise(resolve => setTimeout(resolve, 2000));
+            await new Promise(resolve => setTimeout(resolve, BASE_RETRY_DELAY_MS + jitter));
 
         } catch (error) {
             clearTimeout(timeoutId);
             if (error.name === "AbortError") {
                 console.warn(`[ProjectId] onboardUser attempt ${attempt} aborted (timeout or connection removed)`);
                 if (externalSignal?.aborted) return null;   // connection gone – stop retrying
+                // A timed-out attempt still needs the pause; retrying at once would
+                // just spend the whole budget on back-to-back timeouts.
+                if (attempt < MAX_ATTEMPTS) {
+                    await new Promise(resolve => setTimeout(resolve, BASE_RETRY_DELAY_MS));
+                }
                 continue;
             }
             if (attempt === MAX_ATTEMPTS) {
                 console.warn(`[ProjectId] onboardUser failed after ${MAX_ATTEMPTS} attempts: ${error.message}`);
                 return null;
             }
-            // Continue to next attempt instead of throwing (which would skip remaining retries)
+            // Wait with jitter before retrying
+            const jitter = Math.floor(Math.random() * 5000);
             console.warn(`[ProjectId] onboardUser attempt ${attempt} failed: ${error.message}, retrying...`);
-            await new Promise(resolve => setTimeout(resolve, 2000));
+            await new Promise(resolve => setTimeout(resolve, BASE_RETRY_DELAY_MS + jitter));
         } finally {
             clearTimeout(timeoutId);
             externalSignal?.removeEventListener("abort", forwardAbort);

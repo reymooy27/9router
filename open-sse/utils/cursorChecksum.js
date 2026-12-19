@@ -7,6 +7,7 @@
 
 import crypto from "crypto";
 import { v5 as uuidv5 } from "uuid";
+import { isEncryptedCursorSecret } from "./cursorSession.js";
 
 /**
  * Generate SHA-256 hash like generateHashed64Hex
@@ -93,6 +94,9 @@ export function generateCursorChecksum(machineId) {
  * @returns {Object} - Headers object
  */
 export function buildCursorHeaders(accessToken, machineId = null, ghostMode = true) {
+  if (isEncryptedCursorSecret(accessToken)) {
+    throw new Error("Cursor access token is still encrypted at rest (cursor-safe-storage). Import the decrypted session.");
+  }
   // Clean token if it has prefix
   const cleanToken = accessToken.includes("::")
     ? accessToken.split("::")[1]
@@ -128,7 +132,8 @@ export function buildCursorHeaders(accessToken, machineId = null, ghostMode = tr
     "x-amzn-trace-id": `Root=${crypto.randomUUID()}`,
     "x-client-key": clientKey,
     "x-cursor-checksum": checksum,
-    "x-cursor-client-version": "3.1.0",
+    "x-cursor-client-version": "3.12.17",
+    "x-cursor-client-commit": "0fb762053c34788bb7760d5673f8a6d4c8589d50",
     "x-cursor-client-type": "ide",
     "x-cursor-client-os": os,
     "x-cursor-client-arch": arch,
