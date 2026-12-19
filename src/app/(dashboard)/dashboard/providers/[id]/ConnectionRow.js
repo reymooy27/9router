@@ -177,7 +177,7 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
             )}
             {isCooldown && connection.isActive !== false && <CooldownTimer until={modelLockUntil} />}
             {connection.lastError && connection.isActive !== false && (
-              <span className="max-w-full truncate text-xs text-red-500 sm:max-w-[300px]" title={connection.lastError}>
+              <span className="max-w-full whitespace-pre-wrap break-all text-xs text-red-500" title={connection.lastError}>
                 {connection.lastError}
               </span>
             )}
@@ -186,7 +186,7 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
               <span className="text-xs text-text-muted">Auto: {connection.globalPriority}</span>
             )}
             {getOneByOneLabel() && (
-              <Badge variant={getOneByOneVariant()} size="sm">
+              <Badge variant={getOneByOneVariant()} size="sm" className="max-w-full whitespace-pre-wrap break-all text-left">
                 {getOneByOneLabel()}
               </Badge>
             )}
